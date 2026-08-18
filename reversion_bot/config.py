@@ -65,7 +65,7 @@ class ReversionConfig:
     require_bullish_close: bool = False
     require_volume_expansion: bool = False
 
-    volume_lookback: int = 20
+    volume_lookback: int = 10
     volume_multiplier_min: float = 1.0
 
     use_vwap_filter: bool = False
@@ -90,7 +90,7 @@ class ReversionConfig:
     loss_reentry_cooldown_minutes: int = 90
 
     max_spread_bps: float = 40.0
-    min_dollar_volume: float = 750_000.0
+    min_dollar_volume: float = 300_000.0
     min_price: float = 2.0
 
 

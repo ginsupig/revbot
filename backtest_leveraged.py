@@ -9,6 +9,9 @@ from __future__ import annotations
 import warnings
 warnings.filterwarnings("ignore")
 
+import os
+import json
+import time
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -17,19 +20,83 @@ from reversion_bot.walkforward import mean_reversion_strategy
 from reversion_bot.analytics import profit_factor, sharpe_ratio, max_drawdown
 
 UNIVERSE = ["TQQQ", "SOXL", "TECL", "NVDL", "TSLL", "AAPU", "METU", "GGLL", "MSFU", "AMZU"]
+CACHE_FILE = "backtest_cache.json"
 
 # Strategy params mirror the bot's ReversionConfig defaults.
 PARAMS = dict(band_length=20, band_std_1=1.0, band_std_2=2.0, rsi_max=48.0, adx_max=40.0)
 
 
+def _load_cache() -> dict:
+    """Load cached OHLCV data to avoid YF rate limits."""
+    if os.path.exists(CACHE_FILE):
+        try:
+            return json.loads(open(CACHE_FILE).read())
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_cache(cache: dict) -> None:
+    """Save OHLCV cache to disk."""
+    try:
+        open(CACHE_FILE, "w").write(json.dumps(cache, default=str))
+    except Exception:
+        pass
+
+
 def load(ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame | None:
-    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=True)
-    if df is None or len(df) == 0:
+    cache = _load_cache()
+    cache_key = f"{ticker}_{period}_{interval}"
+
+    # Try cache first
+    if cache_key in cache:
+        try:
+            data = cache[cache_key]
+            df = pd.DataFrame(data)
+            df["date"] = pd.to_datetime(df["date"])
+            return df if len(df) > 0 else None
+        except Exception:
+            pass
+
+    # Fallback: try Alpaca bars if available, else YF with retries
+    try:
+        from reversion_bot.alpaca_py_client import get_alpaca_client
+        client = get_alpaca_client()
+        from datetime import datetime, timedelta
+        end_date = datetime.now().date()
+        start_date = end_date - timedelta(days=730 if period == "2y" else 365)
+        bars = client.get_stock_bars(
+            ticker,
+            timeframe="1Day",
+            start=start_date.isoformat(),
+            end=end_date.isoformat()
+        ).df
+        if bars is not None and len(bars) > 0:
+            df = bars.reset_index()
+            df.columns = [c.lower() for c in df.columns]
+            df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+            df.rename(columns={"timestamp": "date"}, inplace=True)
+            df = df.dropna().reset_index(drop=True)
+            cache[cache_key] = df.to_dict("records")
+            _save_cache(cache)
+            return df
+    except Exception:
+        pass
+
+    # Fallback to YF with minimal retries (avoid hammering the server)
+    try:
+        df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=True, timeout=10)
+        if df is None or len(df) == 0:
+            return None
+        df.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in df.columns]
+        df = df.reset_index().rename(columns={"Date": "date", "Datetime": "date"})
+        df = df[["date", "open", "high", "low", "close", "volume"]].dropna().reset_index(drop=True)
+        cache[cache_key] = df.to_dict("records")
+        _save_cache(cache)
+        return df
+    except Exception as e:
+        print(f"[error] {ticker}: {e}")
         return None
-    df.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in df.columns]
-    df = df.reset_index().rename(columns={"Date": "date", "Datetime": "date"})
-    df = df[["date", "open", "high", "low", "close", "volume"]].dropna().reset_index(drop=True)
-    return df
 
 
 def trade_stats(res: pd.DataFrame) -> tuple[int, float]:
@@ -53,11 +120,15 @@ def trade_stats(res: pd.DataFrame) -> tuple[int, float]:
 
 def run(period: str = "2y", interval: str = "1d") -> pd.DataFrame:
     rows, curves = [], {}
+    print(f"[backtest] Loading data from cache or YFinance (period={period}, interval={interval})")
     for t in UNIVERSE:
+        print(f"  {t}...", end=" ", flush=True)
         df = load(t, period, interval)
         if df is None or len(df) < 60:
+            print(f"SKIP (bars={0 if df is None else len(df)})")
             rows.append(dict(ticker=t, bars=0 if df is None else len(df), note="insufficient data"))
             continue
+        print(f"OK ({len(df)} bars)")
         res = mean_reversion_strategy(df, **PARAMS)
         res["strategy_return"] = res["strategy_return"].fillna(0)
         eq = (1 + res["strategy_return"]).cumprod()

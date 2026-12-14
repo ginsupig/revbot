@@ -262,3 +262,42 @@ def test_close_long_survives_order_list_failure():
     ex.close_long("OXY")
     assert ex.client.cancelled == []
     assert ex.client.closed == ["OXY"]
+
+
+@pytest.mark.parametrize("candidate,qty", [(long_candidate, "-10"), (short_candidate, "10")])
+def test_entry_rejects_existing_opposite_position(candidate, qty):
+    ex = make_executor(positions=[FakePosition("SPY", qty)])
+    with pytest.raises(RuntimeError):
+        ex.submit_order(candidate())
+    assert not ex.client.orders
+
+
+def test_legacy_entries_have_liquidation_ownership_tag():
+    ex = make_executor()
+    ex.submit_order(long_candidate())
+    assert ex.client.orders[0]["client_order_id"].startswith("revbot-")
+
+
+@pytest.mark.parametrize("qty,method,side", [(10, "close_long", "sell"), (-10, "close_short", "buy")])
+def test_failed_close_restores_protection(monkeypatch, qty, method, side):
+    monkeypatch.setattr("reversion_bot.execution.sleep", lambda *_: None)
+    pos = FakePosition("SPY", str(qty))
+    pos.current_price = "100"
+    ex = make_executor(positions=[pos], close_fail_times=3)
+    with pytest.raises(RuntimeError):
+        getattr(ex, method)("SPY")
+    order = ex.client.orders[-1]
+    assert order["type"] == "stop" and order["side"] == side
+    assert order["qty"] == 10
+    assert order["client_order_id"].startswith("revbot-")
+
+
+def test_failed_close_does_not_stack_on_pending_exit(monkeypatch):
+    monkeypatch.setattr("reversion_bot.execution.sleep", lambda *_: None)
+    pos = FakePosition("SPY", "10")
+    pos.current_price = "100"
+    ex = make_executor(positions=[pos], open_orders=["SPY"], close_fail_times=3)
+    ex.client._open_orders[0].side = "sell"
+    with pytest.raises(RuntimeError):
+        ex.close_long("SPY")
+    assert not ex.client.orders

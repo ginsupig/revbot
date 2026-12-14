@@ -18,6 +18,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 import numpy as np
+import pandas as pd
 
 from .engines.reference import sweep
 from .pipeline import evaluate_sweep, PipelineResult
@@ -36,24 +37,48 @@ def run_gated_sweep(fetch_fn, symbols, start, end, timeframe,
     """Fetch each symbol via ``fetch_fn(sym, start, end, timeframe)``, split a
     holdout tail, sweep both, pool per config, and gate. ``fetch_fn`` injected so
     the core is testable without a broker."""
-    research = defaultdict(list)
-    holdout = defaultdict(list)
-    for sym in symbols:
+    if not 0 < holdout_frac < 1:
+        raise ValueError("holdout_frac must be in (0, 1)")
+    frames = {}
+    for sym in sorted(set(symbols)):
         try:
             bars = fetch_fn(sym, start, end, timeframe)
         except Exception as e:
-            print(f"  # {sym}: {e}")
+            print(f"  # {sym}: {type(e).__name__}")
             continue
         if bars is None or len(bars) < min_bars:
             continue
-        cut = int(round(len(bars) * (1.0 - holdout_frac)))
-        rb, hb = bars.iloc[:cut], bars.iloc[cut:]
-        for cfg, r in sweep(rb, flush_grid, rsi_grid, drop_window).items():
-            research[cfg].extend(r.tolist())
-        for cfg, r in sweep(hb, flush_grid, rsi_grid, drop_window).items():
-            holdout[cfg].extend(r.tolist())
-    research = {k: np.asarray(v, float) for k, v in research.items()}
-    holdout = {k: np.asarray(v, float) for k, v in holdout.items()}
+        bars = bars.copy()
+        if "date" in bars:
+            clock = pd.DatetimeIndex(pd.to_datetime(bars["date"], utc=True))
+        elif isinstance(bars.index, pd.DatetimeIndex):
+            clock = pd.to_datetime(bars.index, utc=True)
+        else:
+            # Synthetic fixtures only; real research needs dated bars.
+            clock = pd.to_datetime(np.arange(len(bars)), unit="D", utc=True)
+        if clock.hasnans or clock.has_duplicates or not clock.is_monotonic_increasing:
+            raise ValueError(f"{sym}: timestamps must be unique and increasing")
+        frames[sym] = (bars.reset_index(drop=True), clock)
+    if not frames:
+        return evaluate_sweep({}, {})
+    # A single calendar boundary for ALL symbols: per-symbol row fractions
+    # leak later dates into research when histories have unequal coverage.
+    dates = sorted({t for _, clock in frames.values() for t in clock})
+    boundary = dates[min(max(1, int(len(dates)*(1-holdout_frac))), len(dates)-1)]
+    research, holdout = defaultdict(list), defaultdict(list)
+    for sym, (bars, clock) in frames.items():
+        cut = int(clock.searchsorted(boundary))
+        if cut < min_bars or len(bars) - cut < 2:
+            continue
+        # Training outcomes stop at the boundary. Holdout indicators get the
+        # causal prefix, but no holdout trades may start in the research head.
+        for dest, frame, first in ((research, bars.iloc[:cut], 0), (holdout, bars, cut)):
+            for cfg, records in sweep(frame, flush_grid, rsi_grid, drop_window,
+                                      start_index=first, return_indices=True).items():
+                dest[cfg].extend((clock[int(i)], sym, float(r)) for i, r in records)
+    # Event-time pooling, not symbol blocks pretending to be time folds.
+    research = {k: np.array([r for _, _, r in sorted(v)]) for k, v in research.items()}
+    holdout = {k: np.array([r for _, _, r in sorted(v)]) for k, v in holdout.items()}
     return evaluate_sweep(research, holdout)
 
 
@@ -66,8 +91,8 @@ def format_report(res: PipelineResult) -> str:
         f"  research Sharpe: {res.research_sharpe:.3f}   deflated: {res.deflated_sharpe:+.3f}"
         f"  (gate: {'PASS' if res.passed_gate else 'fail'})",
         f"  fold robust    : {res.robust}  folds={[round(s,2) for s in res.fold_sharpes]}",
-        f"  breakeven cost : {res.breakeven_bps:.1f} bps",
-        f"  cost sweep     : {_fmt_cost(res.cost)}",
+        f"  breakeven cost (additional bps) : {res.breakeven_bps:.1f} bps",
+        f"  additional cost stress : {_fmt_cost(res.cost)}",
         f"  holdout        : n={res.holdout.get('n',0)} mean={res.holdout.get('mean',0)*100:.3f}% "
         f"PF={res.holdout.get('pf',0):.2f}",
         f"  MC reshuffle   : prob_neg={res.mc.get('prob_negative',0):.2f} "

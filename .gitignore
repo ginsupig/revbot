@@ -45,3 +45,10 @@ symbol_params.json
 
 # Research output, not source.
 report.csv
+
+.audit-venv/
+
+.venv.backup*/
+
+# dated backups made before in-place edits
+*.bak-*

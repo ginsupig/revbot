@@ -61,30 +61,13 @@ def setup_outcomes(high, low, close, atr_arr, signal_idx, exit=EXIT,
     removes the same-bar fill artifact that makes intraday reversion look tradeable
     when it is really bid-ask bounce off the signal-bar close (see the 5Min PF~10
     mirage). ATR/stops are anchored on the signal bar; only the fill price moves."""
-    n = len(close)
+    from .engines.fills import long_exit
     out = []
     for i in signal_idx:
-        ei = i + entry_lag
-        if ei >= n:
-            continue
-        entry = float(open_arr[ei]) if (entry_lag and open_arr is not None) else close[ei]
-        a = max(float(atr_arr[i]) if not np.isnan(atr_arr[i]) else 0.0, entry * ATR_FLOOR_PCT)
-        init_stop = entry - exit["stop"] * a
-        target = entry + exit["target"] * a
-        trail_dist = exit["trail"] * a if exit.get("trail") else None
-        highest = high[ei]
-        end = min(ei + exit["hold"], n - 1)
-        exit_i, ret = end, close[end] / entry - 1.0
-        for j in range(ei + 1, end + 1):
-            highest = max(highest, high[j])
-            cur_stop = init_stop if trail_dist is None else max(init_stop, highest - trail_dist)
-            if low[j] <= cur_stop:
-                exit_i, ret = j, cur_stop / entry - 1.0
-                break
-            if high[j] >= target:
-                exit_i, ret = j, target / entry - 1.0
-                break
-        out.append((int(i), int(exit_i), float(ret - COST_PCT)))
+        result = long_exit(high, low, close, atr_arr, i, exit, open_arr, entry_lag)
+        if result is not None:
+            exit_i, ret = result
+            out.append((int(i), int(exit_i), float(ret - COST_PCT)))
     return out
 
 

@@ -43,7 +43,7 @@ class MLSignalLearner:
             # label-horizon change at zero cost.
             from sklearn.model_selection import TimeSeriesSplit
             self.model = CalibratedClassifierCV(
-                base, method=calibration, cv=TimeSeriesSplit(n_splits=calibration_cv)
+                base, method=calibration, cv=TimeSeriesSplit(n_splits=calibration_cv, gap=1)
             )
         else:
             self.model = base
@@ -128,6 +128,7 @@ class MLSignalLearner:
         loss = (-delta.where(delta < 0, 0)).rolling(window=window).mean()
         rs = gain / loss.replace(0, np.nan)
         rsi = 100 - (100 / (1 + rs))
+        rsi = rsi.mask((loss == 0) & (gain > 0), 100.0)
         return rsi.fillna(50.0)
 
     def fit(self, bars):

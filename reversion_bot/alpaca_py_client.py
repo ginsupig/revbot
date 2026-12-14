@@ -29,10 +29,13 @@ keep working against the returned ``Asset`` objects unchanged.
 """
 from __future__ import annotations
 
+import os
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import (
     MarketOrderRequest,
     LimitOrderRequest,
+    StopOrderRequest,
+    StopLimitOrderRequest,
     TakeProfitRequest,
     StopLossRequest,
     GetOrdersRequest,
@@ -111,9 +114,17 @@ def _build_order_request(kwargs: dict):
                 sl_fields["limit_price"] = stop_loss["limit_price"]
             common["stop_loss"] = StopLossRequest(**sl_fields)
 
-    if str(kwargs.get("type", "market")).lower() == "limit":
+    order_type = str(kwargs.get("type", "market")).lower()
+    if order_type == "limit":
         return LimitOrderRequest(limit_price=kwargs["limit_price"], **common)
-    return MarketOrderRequest(**common)
+    if order_type == "stop":
+        return StopOrderRequest(stop_price=kwargs["stop_price"], **common)
+    if order_type == "stop_limit":
+        return StopLimitOrderRequest(stop_price=kwargs["stop_price"],
+                                     limit_price=kwargs["limit_price"], **common)
+    if order_type == "market":
+        return MarketOrderRequest(**common)
+    raise ValueError(f"Unsupported order type: {order_type}")
 
 
 class _BarsResult:

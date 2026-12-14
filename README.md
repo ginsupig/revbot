@@ -50,11 +50,26 @@ print(result)
 ## Install
 
 ```bash
-pip install numpy pandas pytest alpaca-py
-pytest -q
+python -m pip install -e ".[dev]"
+python -m pytest tests -q
 ```
 
-## Notes
+## Audit and validation
 
-- This package does **not** include broker-state reconciliation, duplicate-order suppression, live market-session checks, or child-leg tracking for bracket replacement.
-- For live deployment, add a session gate, open-position gate, order-idempotency layer, and market data freshness checks.
+See [the September 2026 audit](AUDIT_2026-09-28.md) for corrected execution and
+research defects, historical diagnostic results, and remaining limitations.
+`requirements-audit.lock` records the Python 3.12 Windows environment tested in
+that audit. The repository includes session, ownership, open-position,
+working-order, trailing-stop and liquidation controls; those controls still
+require broker integration and forward observation before production certification.
+
+Current risk plans target the signal moving average. Several legacy backtests
+use fixed ATR targets and same-close fills; their profitability estimates do
+not validate the current live strategy. The new offline diagnostic is:
+
+```powershell
+.venv\Scripts\python.exe -m research.audit_reversion state/audit_20260928/AAPL_5Min.csv
+```
+
+The diagnostic never places orders. Its output lists assumptions and is not a
+claim of future profitability.

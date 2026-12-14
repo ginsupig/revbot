@@ -288,3 +288,18 @@ def test_executor_replace_stop_order_works_through_alpaca_py():
     assert name == "replace_order_by_id"
     assert oid == "oid-4"
     assert order_data.stop_price == 101.24     # rounded to cents
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_emergency_stop_is_never_translated_to_market(side):
+    from alpaca.trading.requests import StopOrderRequest
+    req = _build_order_request(dict(symbol="SPY", qty=10, side=side,
+                                   type="stop", stop_price=98, time_in_force="gtc"))
+    assert isinstance(req, StopOrderRequest)
+    assert req.stop_price == 98
+    assert req.client_order_id.startswith("revbot-")
+
+
+def test_unknown_order_type_fails_closed():
+    with pytest.raises(ValueError, match="Unsupported order type"):
+        _build_order_request(dict(symbol="SPY", qty=10, side="sell", type="typo"))

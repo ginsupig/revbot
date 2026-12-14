@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from math import floor
+from math import floor, isfinite
 
 from .config import RiskConfig
 from .models import PositionPlan, ReversionDecision
@@ -17,11 +17,11 @@ class RiskManager:
         conviction_score: float = 0.5,
         entry_style: str = "mean_reversion",
     ) -> PositionPlan:
-        entry = float(decision.close or 0.0)
+        entry = round(float(decision.close or 0.0), 2)
         atr = float(decision.atr or 0.0)
 
-        if entry <= 0:
-            raise ValueError("Entry price must be positive.")
+        if not isfinite(entry) or entry <= 0 or not isfinite(atr) or atr <= 0:
+            raise ValueError("Entry price and ATR must be finite and positive.")
 
         atr_floor = entry * self.config.atr_floor_pct
         atr = max(atr, atr_floor)
@@ -31,7 +31,7 @@ class RiskManager:
         stop = round(entry - atr * stop_mult, 2)
         target = round(float(decision.sma or 0.0), 2)
 
-        if stop >= entry or target <= entry:
+        if not isfinite(target) or stop <= 0 or stop >= entry or target <= entry:
             raise ValueError(
                 f"Invalid stop/entry/target: stop={stop}, entry={entry}, target={target}"
             )
@@ -58,11 +58,11 @@ class RiskManager:
     ) -> PositionPlan:
         """Mirror of build_long_plan for a sell-to-open: stop *above* entry,
         target *below*. Sizing (risk budget, value cap) is identical."""
-        entry = float(decision.close or 0.0)
+        entry = round(float(decision.close or 0.0), 2)
         atr = float(decision.atr or 0.0)
 
-        if entry <= 0:
-            raise ValueError("Entry price must be positive.")
+        if not isfinite(entry) or entry <= 0 or not isfinite(atr) or atr <= 0:
+            raise ValueError("Entry price and ATR must be finite and positive.")
 
         atr_floor = entry * self.config.atr_floor_pct
         atr = max(atr, atr_floor)
@@ -72,7 +72,7 @@ class RiskManager:
         stop = round(entry + atr * stop_mult, 2)
         target = round(float(decision.sma or 0.0), 2)
 
-        if stop <= entry or target >= entry:
+        if not isfinite(target) or target <= 0 or stop <= entry or target >= entry:
             raise ValueError(
                 f"Invalid short stop/entry/target: stop={stop}, entry={entry}, target={target}"
             )
@@ -111,8 +111,16 @@ class RiskManager:
                 f"Risk/reward below minimum threshold: {rr_ratio:.2f} < {self.config.min_rr:.2f}"
             )
 
-        conviction_boost = min(max(conviction_score - 0.50, 0.0), 0.35)
-        risk_budget = account_equity * self.config.risk_per_trade_pct * (1.0 + conviction_boost)
+        if not isfinite(account_equity) or account_equity <= 0:
+            raise ValueError("Account equity must be finite and positive.")
+        if not (0 < self.config.risk_per_trade_pct <= 1):
+            raise ValueError("risk_per_trade_pct must be in (0, 1].")
+        if not (0 < self.config.max_position_value_pct <= 1):
+            raise ValueError("max_position_value_pct must be in (0, 1].")
+        if self.config.round_lot < 1 or int(self.config.round_lot) != self.config.round_lot:
+            raise ValueError("round_lot must be a positive integer.")
+        # A score is not evidence that the configured hard risk cap may be exceeded.
+        risk_budget = account_equity * self.config.risk_per_trade_pct
 
         raw_qty = floor(risk_budget / max(risk_per_share, 1e-9))
         # Never floor UP to min_qty: if the risk budget can't afford even min_qty
@@ -130,6 +138,7 @@ class RiskManager:
         max_position_value = account_equity * self.config.max_position_value_pct
         qty_cap_by_value = floor(max_position_value / entry)
         qty = min(qty, max(qty_cap_by_value, 0))
+        qty = (qty // self.config.round_lot) * self.config.round_lot
 
         if qty < self.config.min_qty:
             raise ValueError("Calculated quantity below minimum tradeable size.")

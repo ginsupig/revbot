@@ -27,3 +27,7 @@ dev = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.setuptools.packages.find]
+include = ["reversion_bot*", "research*"]
+namespaces = false

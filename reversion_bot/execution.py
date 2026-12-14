@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from math import isfinite
 
 from alpaca_trade_api.rest import REST
 from time import sleep
@@ -9,6 +10,7 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import HTTPError
 
 from .models import PositionPlan
+from .ownership import tag_client_order_id
 
 
 class AlpacaExecutor:
@@ -191,13 +193,14 @@ class AlpacaExecutor:
         if not clock.is_open:
             raise RuntimeError("Market is closed. Cannot submit order.")
 
-        if self.has_open_long_position(symbol):
+        if self.has_open_position(symbol):
             raise RuntimeError(f"Position for {symbol} already exists.")
 
         if self.has_open_order(symbol):
             raise RuntimeError(f"Working order already exists for {symbol}.")
 
         order_data = {
+            "client_order_id": tag_client_order_id(),
             "symbol": symbol,
             "qty": plan.qty,
             "side": "buy",
@@ -218,13 +221,14 @@ class AlpacaExecutor:
         if not clock.is_open:
             raise RuntimeError("Market is closed. Cannot submit order.")
 
-        if self.has_open_short_position(symbol):
+        if self.has_open_position(symbol):
             raise RuntimeError(f"Short position for {symbol} already exists.")
 
         if self.has_open_order(symbol):
             raise RuntimeError(f"Working order already exists for {symbol}.")
 
         order_data = {
+            "client_order_id": tag_client_order_id(),
             "symbol": symbol,
             "qty": plan.qty,
             "side": "sell",
@@ -279,7 +283,8 @@ class AlpacaExecutor:
         )
 
     def rearm_protective_stop(self, symbol: str, qty: float, side: str,
-                              reference_price: float, stop_pct: float = 0.02):
+                              reference_price: float, stop_pct: float = 0.02,
+                              stop_price_override: float | None = None):
         """Emergency backstop for a position whose close FAILED after its
         bracket legs were already cancelled: submit a plain GTC stop so the
         position is never carried with zero protection. Long -> sell stop
@@ -304,7 +309,12 @@ class AlpacaExecutor:
             else:
                 order_side = "buy"
                 stop_price = px * (1.0 + float(stop_pct))
+            if stop_price_override is not None:
+                stop_price = float(stop_price_override)
+            if not isfinite(stop_price) or stop_price <= 0:
+                raise ValueError("Invalid protective stop price")
             order = self.client.submit_order(
+                client_order_id=tag_client_order_id(),
                 symbol=symbol,
                 qty=whole_qty,
                 side=order_side,
@@ -407,6 +417,7 @@ class AlpacaExecutor:
         untouched (unlike the global cancel_all_orders the EOD path uses).
         """
         symbol = symbol.strip().upper()
+        prior_stop = self.open_stop_leg(symbol)
         self._cancel_orders_for_symbol(symbol)
         # Cancelled qty can take a beat to free server-side, so the first close
         # may still see held shares; retry a few times before giving up.
@@ -417,6 +428,7 @@ class AlpacaExecutor:
             except Exception as e:  # noqa: BLE001 - retried/propagated below
                 last_exc = e
                 sleep(0.5)
+        self._protect_after_failed_close(symbol, prior_stop)
         raise last_exc
 
     def close_short(self, symbol: str):
@@ -427,6 +439,7 @@ class AlpacaExecutor:
         brackets are untouched.
         """
         symbol = symbol.strip().upper()
+        prior_stop = self.open_stop_leg(symbol)
         self._cancel_orders_for_symbol(symbol)
         last_exc: Exception | None = None
         for _ in range(3):
@@ -435,7 +448,38 @@ class AlpacaExecutor:
             except Exception as e:  # noqa: BLE001 - retried/propagated below
                 last_exc = e
                 sleep(0.5)
+        self._protect_after_failed_close(symbol, prior_stop)
         raise last_exc
+
+    def _protect_after_failed_close(self, symbol: str, prior_stop) -> None:
+        """Reconcile after an ambiguous close failure before restoring protection.
+
+        A timeout may have accepted the close. Never blindly add another sell
+        when a closing order is pending, or after the position has disappeared.
+        """
+        try:
+            positions = self.get_positions()
+            pos = next((p for p in positions if str(p.symbol).upper() == symbol), None)
+            if pos is None or float(pos.qty) == 0:
+                return
+            qty = float(pos.qty)
+            side = "long" if qty > 0 else "short"
+            exit_side = "sell" if qty > 0 else "buy"
+            orders = self.list_open_orders()
+            if any(str(getattr(o, "symbol", "")).upper() == symbol
+                   and str(getattr(o, "side", "")).lower().split(".")[-1] == exit_side
+                   for o in orders):
+                logging.error("Close failed for %s; exit order still pending; reconcile next cycle.", symbol)
+                return
+            px = float(getattr(pos, "current_price", 0) or getattr(pos, "avg_entry_price", 0))
+            old = float(prior_stop["stop_price"]) if prior_stop else None
+            # Reuse the original stop when still actionable; otherwise use the
+            # emergency backstop and report it (broker may reject a crossed stop).
+            actionable = old is not None and (0 < old < px if qty > 0 else old > px)
+            self.rearm_protective_stop(symbol, abs(qty), side, px,
+                                      stop_price_override=old if actionable else None)
+        except Exception as exc:
+            logging.critical("Cannot reconcile protection for %s after failed close: %s", symbol, exc)
 
     def _cancel_orders_for_symbol(self, symbol: str) -> None:
         """Best-effort cancel of every working order for one symbol.
@@ -502,6 +546,9 @@ class AlpacaExecutor:
 
     @staticmethod
     def _validate_plan(plan: PositionPlan) -> None:
+        if not all(isfinite(float(v)) for v in
+                   (plan.qty, plan.entry_price, plan.stop_price, plan.target_price)):
+            raise ValueError("Quantity and bracket prices must be finite.")
         if plan.qty <= 0:
             raise ValueError("Quantity must be positive.")
         if plan.entry_price <= 0:
@@ -515,6 +562,9 @@ class AlpacaExecutor:
 
     @staticmethod
     def _validate_short_plan(plan: PositionPlan) -> None:
+        if not all(isfinite(float(v)) for v in
+                   (plan.qty, plan.entry_price, plan.stop_price, plan.target_price)):
+            raise ValueError("Quantity and bracket prices must be finite.")
         if plan.qty <= 0:
             raise ValueError("Quantity must be positive.")
         if plan.entry_price <= 0:

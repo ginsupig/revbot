@@ -27,48 +27,28 @@ def flush_bounce_signals(bars, flush_pct: float, drop_window: int, rsi_max: floa
     return ((drop <= -abs(flush_pct)) & (rsi <= rsi_max)).fillna(False).to_numpy()
 
 
-def _trade_returns(high, low, close, atr_arr, signal_idx, exit):
-    sig = set(signal_idx)
-    n = len(close)
+def _trade_returns(high, low, close, atr_arr, signal_idx, exit,
+                   open_arr=None, entry_lag=0, return_indices=False):
+    from .fills import long_exit
     out = []
-    in_pos = False
-    entry = init_stop = target = highest = 0.0
-    trail_dist = None
-    held = 0
     last_exit = -10 ** 9
     last_loss = False
-    for i in range(n):
-        if in_pos:
-            held += 1
-            highest = max(highest, high[i])
-            cur_stop = init_stop if trail_dist is None else max(init_stop, highest - trail_dist)
-            r = None
-            if low[i] <= cur_stop:
-                r = cur_stop / entry - 1.0
-            elif high[i] >= target:
-                r = target / entry - 1.0
-            elif held >= exit["hold"]:
-                r = close[i] / entry - 1.0
-            if r is not None:
-                out.append(r - COST_PCT)
-                in_pos = False
-                last_exit = i
-                last_loss = (r - COST_PCT) < 0
-        if not in_pos and i in sig:
-            cd = LOSS_COOLDOWN if last_loss else COOLDOWN
-            if i - last_exit > cd:
-                entry = close[i]
-                a = max(float(atr_arr[i]) if not np.isnan(atr_arr[i]) else 0.0, entry * ATR_FLOOR_PCT)
-                init_stop = entry - exit["stop"] * a
-                target = entry + exit["target"] * a
-                trail_dist = exit["trail"] * a if exit.get("trail") else None
-                highest = high[i]
-                in_pos = True
-                held = 0
+    for i in sorted(set(signal_idx)):
+        cd = LOSS_COOLDOWN if last_loss else COOLDOWN
+        if i - last_exit <= cd:
+            continue
+        result = long_exit(high, low, close, atr_arr, i, exit, open_arr, entry_lag)
+        if result is None:
+            continue
+        last_exit, gross = result
+        net = gross - COST_PCT
+        out.append((last_exit, net) if return_indices else net)
+        last_loss = net < 0
     return out
 
 
-def sweep(bars, flush_grid, rsi_grid, drop_window: int = 3, exit=EXIT) -> dict:
+def sweep(bars, flush_grid, rsi_grid, drop_window: int = 3, exit=EXIT, entry_lag=1,
+          start_index=0, return_indices=False) -> dict:
     """``{config_key: per_trade_returns}`` over the flush_pct x rsi_max grid."""
     high = bars["high"].astype(float).to_numpy()
     low = bars["low"].astype(float).to_numpy()
@@ -77,6 +57,8 @@ def sweep(bars, flush_grid, rsi_grid, drop_window: int = 3, exit=EXIT) -> dict:
     out = {}
     for fp, rm in itertools.product(flush_grid, rsi_grid):
         idx = np.flatnonzero(flush_bounce_signals(bars, fp, drop_window, rm))
+        idx = idx[idx >= start_index]
         out[f"flush{fp:g}_rsi{rm:g}"] = np.asarray(
-            _trade_returns(high, low, close, atr_arr, idx, exit), dtype=float)
+            _trade_returns(high, low, close, atr_arr, idx, exit,
+                           bars["open"].astype(float).to_numpy(), entry_lag, return_indices), dtype=float)
     return out

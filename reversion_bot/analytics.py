@@ -51,10 +51,17 @@ def sharpe_ratio(trades, risk_free_rate=0.0, periods_per_year: float = 252.0):
     return excess.mean() / std * np.sqrt(periods_per_year)
 
 def max_drawdown(trades):
-    equity = trades['pnl'].cumsum()
-    roll_max = equity.cummax()
-    drawdown = equity - roll_max
-    return drawdown.min()
+    """Compounded return drawdown, including the initial capital peak.
+
+    This is realized-equity drawdown when pnl only books exits; it does not
+    substitute for marking open positions to market.
+    """
+    returns = trades['pnl'].dropna().to_numpy(dtype=float)
+    if not np.isfinite(returns).all() or (returns < -1).any():
+        raise ValueError("pnl must contain finite fractional returns >= -1")
+    equity = np.r_[1.0, np.cumprod(1.0 + returns)]
+    peaks = np.maximum.accumulate(equity)
+    return float(np.min(equity / peaks - 1.0))
 
 
 def ulcer_index(equity_curve) -> float:

@@ -1,5 +1,6 @@
 import os
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -26,18 +27,20 @@ from reversion_bot.allowlist import (
 )
 from reversion_bot.symbol_params import load_symbol_params, build_symbol_configs
 from reversion_bot.single_instance import acquire_lock, release_lock
-from reversion_bot.schedule import session_done, within_minutes_before_close
+from reversion_bot.schedule import session_done
 from reversion_bot.heartbeat import write_heartbeat
+from reversion_bot.live_config import parse_bool, risk_config_from_env, strategy_config_from_env
 from reversion_bot.market_regime import (
     is_risk_off,
     suppress_longs_if_risk_off,
     suppress_longs_by_sector,
+    suppress_shorts_unless_risk_off,
 )
 from reversion_bot.sectors import sector_for, etf_for_sector
-from reversion_bot.universe import select_base_universe, broad_reversion_universe
+from reversion_bot.universe import select_base_universe
 from reversion_bot.swing import is_moc_entry_window, should_block_entry_now, holds_overnight
 from reversion_bot.channel import select_breakout_exits, select_breakdown_exits
-from run_real_backtest import fetch_alpaca_bars
+from run_real_backtest import fetch_alpaca_bars, fetch_alpaca_bars_batch
 
 # Lock scoped to this checkout (not cwd), so a separate deployment can still
 # run its own bot — only a duplicate of *this* one is refused.
@@ -155,16 +158,38 @@ def preflight_check(executor, paper: bool) -> bool:
               "short signals will be rejected by the broker.")
     return True
 
-def parse_bool(value: str, default: bool = False) -> bool:
-    if value is None:
-        return default
-    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+def bars_per_trading_day(timeframe: str) -> int:
+    """Regular-session bars per trading day for an Alpaca timeframe string.
+
+    Parses '<n><unit>' forms (1Min, 5Min, 15Min, 1Hour, 1Day) and bare units
+    (Minute, Hour, Day, daily). The old heuristic ('5' in tf -> 78 else 390)
+    was wrong for every non-5-minute intraday timeframe AND for 1Day: daily
+    mode computed a 3-calendar-day window against a 160-bar lookback, so
+    swing mode (and the channel exit's daily fetch) could never see enough
+    history to trade — silently, every cycle.
+    """
+    tf = str(timeframe).strip().lower()
+    m = re.match(r"(\d*)\s*(min|hour|day|daily)", tf)
+    if not m:
+        return 78  # unknown string: keep the old 5Min-class assumption
+    n = int(m.group(1) or 1)
+    unit = m.group(2)
+    if unit == "min":
+        return max(1, 390 // n)
+    if unit == "hour":
+        return max(1, 390 // (60 * n))
+    return 1  # day / daily
+
 
 def get_fetch_days(timeframe: str, lookback: int) -> int:
-    tf = timeframe.strip().lower()
-    # Estimate days needed to cover the lookback window
-    bars_per_day = 78 if "5" in tf else 390
-    return max(3, int((lookback / bars_per_day) * 3) + 2)
+    """Calendar days of history needed so the fetch covers `lookback` bars.
+
+    trading days = ceil(lookback / bars-per-day), then scaled 7/5 for
+    weekends plus slack for holidays/half-days and the partial current day.
+    """
+    per_day = bars_per_trading_day(timeframe)
+    trading_days = -(-int(lookback) // per_day)  # ceil
+    return max(5, (trading_days * 7) // 5 + 5)
 
 def build_fetch_window(timeframe: str, lookback: int) -> tuple[str, str]:
     now_utc = datetime.now(timezone.utc)
@@ -180,7 +205,85 @@ async def fetch_bars_for_symbol(symbol: str, timeframe: str, lookback: int):
     return await asyncio.to_thread(fetch_alpaca_bars, symbol, start, end, timeframe)
 
 
-async def evaluate_market_regime(symbol: str, timeframe: str, ema_length: int) -> bool:
+def completed_bars_only(bars, timeframe: str, now_utc: datetime | None = None):
+    """Drop a still-forming intraday candle before evaluating a signal."""
+    if bars is None or getattr(bars, "empty", True) or "date" not in bars.columns:
+        return bars
+    match = re.match(r"(\d*)\s*(min|hour)", str(timeframe).strip().lower())
+    if not match:
+        return bars  # daily MOC signals intentionally use today's daily bar
+    count = int(match.group(1) or 1)
+    seconds = count * (60 if match.group(2) == "min" else 3600)
+    now = now_utc or datetime.now(timezone.utc)
+    import pandas as pd
+    timestamps = pd.to_datetime(bars["date"], utc=True, errors="coerce")
+    return bars.loc[timestamps <= now - timedelta(seconds=seconds)].reset_index(drop=True)
+
+
+def spread_quote_feed() -> str | None:
+    """Quote feed for the spread gate (env SPREAD_QUOTE_FEED; unset = SDK default).
+
+    On the free data plan the default feed is IEX, whose quote is IEX's own book,
+    not the NBBO: on 2026-11-13 the median IEX spread was 1609 bps on ARM and
+    699 on CRWD against 12 on SIP, so the 40 bps gate rejected liquid names all
+    day. "delayed_sip" is the 15-minute-delayed NBBO that plan allows: stale,
+    but a real market spread, and entries are limit orders, so a fresh spread
+    blowout can't fill far from the plan.
+    """
+    feed = (os.getenv("SPREAD_QUOTE_FEED") or "").strip().lower()
+    return feed or None
+
+
+def fetch_spread_quote(client, symbol: str):
+    feed = spread_quote_feed()
+    return client.get_latest_quote(symbol, feed=feed) if feed else client.get_latest_quote(symbol)
+
+
+def attach_quote_spread(bars, quote):
+    """Attach latest NBBO spread in basis points to the final bar."""
+    if bars is None or getattr(bars, "empty", True) or quote is None:
+        return bars
+    bid = float(getattr(quote, "bid_price", 0) or 0)
+    ask = float(getattr(quote, "ask_price", 0) or 0)
+    mid = (bid + ask) / 2.0
+    if bid <= 0 or ask < bid or mid <= 0:
+        return bars
+    out = bars.copy()
+    out["spread_bps"] = float("nan")
+    out.loc[out.index[-1], "spread_bps"] = (ask - bid) / mid * 10_000.0
+    return out
+
+
+async def fetch_bars_for_symbols(symbols, timeframe: str, lookback: int,
+                                 chunk_size: int = 50, retries: int = 2) -> dict:
+    """Pre-fetch bars for many symbols in a few batched requests (not one per name).
+
+    Collapses ~N concurrent single-symbol TLS handshakes into ceil(N/chunk_size)
+    requests, each retried with backoff. Returns ``{symbol: DataFrame}``; symbols
+    the feed omits (or a chunk that fails every retry) are simply absent, so the
+    caller falls back to an individual fetch for just those — never the whole
+    universe. Chunked so one giant request can't time the whole cycle out.
+    """
+    start, end = build_fetch_window(timeframe, lookback)
+    out: dict = {}
+    for i in range(0, len(symbols), max(chunk_size, 1)):
+        chunk = list(symbols[i:i + chunk_size])
+        for attempt in range(retries + 1):
+            try:
+                got = await asyncio.to_thread(
+                    fetch_alpaca_bars_batch, chunk, start, end, timeframe)
+                out.update(got)
+                break
+            except Exception as e:
+                if attempt >= retries:
+                    print(f"[BATCH] chunk of {len(chunk)} failed after "
+                          f"{retries + 1} tries ({e}); falling back per-symbol.")
+                else:
+                    await asyncio.sleep(2 ** attempt)
+    return out
+
+
+async def evaluate_market_regime(symbol: str, timeframe: str, ema_length: int) -> bool | None:
     """Fetch the benchmark and decide if the market is risk-off (below trend).
 
     Fail-open: any fetch error or thin data returns False (risk-on) so a
@@ -200,8 +303,8 @@ async def evaluate_market_regime(symbol: str, timeframe: str, ema_length: int) -
             confirm_bars=int(os.getenv("REGIME_CONFIRM_BARS", 3)),
         )
     except Exception as e:
-        print(f"[REGIME] benchmark fetch failed ({e}); treating as risk-on.")
-        return False
+        print(f"[REGIME] benchmark fetch failed ({e}); regime unavailable.")
+        return None
 
 
 # Sector-regime cache: the gate is a DAILY EMA, so a sector ETF's risk-off state
@@ -247,16 +350,27 @@ async def evaluate_sector_regime(active_sectors, timeframe: str, ema_length: int
             regime[sector] = fresh[etf]
     return regime
 
-async def evaluate_symbol_only(symbol, lookback, timeframe, service, executor, short_bias=False, account_equity=None):
+async def evaluate_symbol_only(symbol, lookback, timeframe, service, executor,
+                               short_bias=False, account_equity=None, prefetched_bars=None):
     try:
         if await asyncio.to_thread(executor.has_open_position, symbol):
             return None
 
-        bars = await fetch_bars_for_symbol(symbol, timeframe, lookback)
+        # Use the batched pre-fetch when present; otherwise fetch this one symbol
+        # (also the fallback path for a name the batch didn't return).
+        bars = prefetched_bars
+        if bars is None:
+            bars = await fetch_bars_for_symbol(symbol, timeframe, lookback)
+        bars = completed_bars_only(bars, timeframe)
         if bars is None or len(bars) < lookback:
             return None
 
         bars = bars.tail(lookback)
+        try:
+            quote = await asyncio.to_thread(fetch_spread_quote, executor.client, symbol)
+            bars = attach_quote_spread(bars, quote)
+        except Exception:
+            pass  # live strategy config fails closed on the missing spread
         if account_equity is None:
             account_equity = await asyncio.to_thread(get_account_equity, executor)
         result = await asyncio.to_thread(service.evaluate_symbol, symbol, bars, account_equity, short_bias)
@@ -267,23 +381,40 @@ async def evaluate_symbol_only(symbol, lookback, timeframe, service, executor, s
         print(f"[ERROR] {symbol}: {e}\n{traceback.format_exc()}")
         return None
 
-async def execute_candidates(governor, executor, portfolio_state, candidates):
+async def execute_candidates(governor, executor, portfolio_state, candidates, service=None):
     if not candidates:
         print("[INFO] No candidates to execute.")
         return
 
+    ranked = (
+        governor.rank_candidates(list(candidates))
+        if hasattr(governor, "rank_candidates")
+        else list(candidates)
+    )
     trades_this_cycle = 0
-    for candidate in candidates:
+    for candidate in ranked:
         # Isolate each candidate: a broker rejection on one (e.g. a short blocked
         # by shorting_enabled, a wash-trade error, or a transient 4xx) must NOT
         # abort the remaining approved candidates or skip their portfolio_state
         # update. Previously one exception unwound the whole loop.
         symbol = candidate.get("symbol", "?")
         try:
-            if governor.approve(candidate, executor=executor, trades_executed_this_cycle=trades_this_cycle):
+            approved = await asyncio.to_thread(
+                governor.approve, candidate, executor, trades_this_cycle
+            )
+            if approved:
                 print(f"[INFO] Executing trade for {symbol}.")
                 await asyncio.to_thread(executor.submit_order, candidate)
                 portfolio_state.update(candidate)
+                # Book the TradeRecord ONLY after a successful submission —
+                # logging it at decision time filled trades.jsonl with vetoed/
+                # rejected signals that reconcile_outcomes then mis-attributed
+                # real closes to (audit M3).
+                if service is not None:
+                    try:
+                        service.record_submitted_trade(candidate)
+                    except Exception as e:
+                        print(f"[WARN] trade-record log failed for {symbol}: {e}")
                 trades_this_cycle += 1
             else:
                 print(f"[INFO] Candidate {symbol} not approved by governor.")
@@ -292,17 +423,53 @@ async def execute_candidates(governor, executor, portfolio_state, candidates):
 
 # --- EOD Liquidation ---
 
+def _minutes_env(name: str, default: int) -> int:
+    """Parse a minutes env var without ever raising.
+
+    These are read inside the trading loop; a malformed value ('10.5',
+    '15 min') used to raise ValueError mid-session -> loop death -> supervisor
+    restart -> immediate re-crash, a crash loop that started exactly at the
+    market open. Malformed values warn once per value and use the default.
+    """
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        if raw not in _minutes_env._warned:  # type: ignore[attr-defined]
+            print(f"[CONFIG] Ignoring malformed {name}={raw!r}; using {default}.")
+            _minutes_env._warned.add(raw)    # type: ignore[attr-defined]
+        return default
+
+
+_minutes_env._warned = set()  # type: ignore[attr-defined]
+
+# Last close time successfully fetched from the broker, per CT date. On a
+# clock-API blip we fall back to TODAY'S cached value (correct on half-days)
+# before the last-resort 15:00 CT guess — the guess is wrong on a 12:00 CT
+# early close, where it would let entries through after the real close.
+_CLOSE_CT_CACHE: dict = {}
+
+
 def _get_close_ct(executor) -> datetime:
     """Get today's close time from the broker clock (handles half-days).
 
-    Falls back to the standard 15:00 CT if the API call fails.
+    Falls back to the day's cached value, then to the standard 15:00 CT.
     """
     ct = ZoneInfo("America/Chicago")
     now_ct = datetime.now(ct)
+    today = now_ct.date().isoformat()
     try:
         clock = executor.client.get_clock()
-        return clock.next_close.astimezone(ct)
+        close_ct = clock.next_close.astimezone(ct)
+        _CLOSE_CT_CACHE.clear()
+        _CLOSE_CT_CACHE[today] = close_ct
+        return close_ct
     except Exception:
+        cached = _CLOSE_CT_CACHE.get(today)
+        if cached is not None:
+            return cached
         return now_ct.replace(hour=15, minute=0, second=0, microsecond=0)
 
 
@@ -312,7 +479,7 @@ def is_eod_liquidation_window(executor) -> bool:
     Uses the broker clock so it fires correctly on half-day early closes
     (e.g. day before July 4th, day after Thanksgiving).
     """
-    lead_minutes = int(os.getenv("EOD_LIQUIDATION_MINUTES", 10))
+    lead_minutes = _minutes_env("EOD_LIQUIDATION_MINUTES", 10)
     now_ct = datetime.now(ZoneInfo("America/Chicago"))
     close_ct = _get_close_ct(executor)
     start_ct = close_ct - timedelta(minutes=lead_minutes)
@@ -325,7 +492,7 @@ def is_eod_entry_cutoff(executor) -> bool:
     Uses the broker clock so it fires correctly on half-day early closes.
     Set EOD_ENTRY_CUTOFF_MINUTES=0 to disable.
     """
-    minutes = int(os.getenv("EOD_ENTRY_CUTOFF_MINUTES", 20))
+    minutes = _minutes_env("EOD_ENTRY_CUTOFF_MINUTES", 20)
     if minutes <= 0:
         return False
     now_ct = datetime.now(ZoneInfo("America/Chicago"))
@@ -334,8 +501,29 @@ def is_eod_entry_cutoff(executor) -> bool:
     return start_ct <= now_ct < close_ct
 
 
+def validate_eod_windows(poll_interval: int) -> None:
+    """Warn at startup about EOD window configs that silently misbehave.
+
+    - cutoff < liquidation: an entry can be opened that can't be flattened
+      before the bell (the live orphaned-short failure).
+    - poll_interval >= the liquidation window: a sleeping loop can hop clean
+      over the flatten and never liquidate.
+    """
+    liq = _minutes_env("EOD_LIQUIDATION_MINUTES", 10)
+    cut = _minutes_env("EOD_ENTRY_CUTOFF_MINUTES", 20)
+    if 0 < cut < liq:
+        print(f"[CONFIG] WARNING: EOD_ENTRY_CUTOFF_MINUTES={cut} < "
+              f"EOD_LIQUIDATION_MINUTES={liq} — entries may open too late to flatten.")
+    if liq > 0 and poll_interval >= liq * 60:
+        print(f"[CONFIG] WARNING: TRADE_POLL_INTERVAL={poll_interval}s >= the "
+              f"{liq}-minute liquidation window — the loop can sleep straight "
+              f"past the EOD flatten.")
+
+
 # Once-per-day stamp so the carryover flatten runs on the day's FIRST open cycle
 # but a same-day crash-restart does NOT flatten positions opened earlier today.
+from reversion_bot.ownership import cancel_our_open_orders, owned_symbols
+
 _RECONCILE_STAMP = Path(__file__).resolve().parent / "state" / "last_reconcile.date"
 
 
@@ -385,36 +573,81 @@ async def reconcile_carryover(executor) -> None:
         return
     print(f"[STARTUP] Flattening {len(positions)} overnight carryover position(s) "
           f"before trading: {names}")
-    await liquidate_all_positions(executor)
-    _mark_reconciled_today()
+    if await liquidate_all_positions(executor):
+        _mark_reconciled_today()
+    else:
+        # Do NOT stamp: a carryover whose close failed (after its bracket legs
+        # were already cancelled) must be retried next cycle, not abandoned
+        # until tomorrow with no stop attached.
+        print("[STARTUP] Carryover flatten incomplete — will retry next cycle.")
 
 
-async def liquidate_all_positions(executor):
-    """Cancel all open orders then market-sell every open position."""
+async def liquidate_all_positions(executor) -> bool:
+    """Cancel all open orders then market-close every open position.
+
+    Returns True only when nothing is left open (or there was nothing to do).
+    Returns False when any close failed — callers must not treat the session
+    as reconciled and should retry. A position whose close failed after its
+    bracket legs were cancelled gets an emergency GTC stop re-armed so it is
+    never carried with zero protection; the next attempt's per-symbol cancel
+    clears that stop before retrying the close.
+    """
     print("[EOD] Starting end-of-day liquidation...")
 
-    # Cancel all open orders first so stops/limits don't interfere
-    try:
-        executor.client.cancel_all_orders()
-        print("[EOD] All open orders cancelled.")
-    except Exception as e:
-        print(f"[EOD] Failed to cancel orders: {e}")
+    # OWNER-SCOPED. This used to call cancel_all_orders() and then close EVERY
+    # row of list_positions() -- no owner filter -- three times a session. It was
+    # harmless only because revbot is the sole occupant of its account; on a
+    # shared one it cancels other bots' brackets and liquidates their positions.
+    # Ownership is by client_order_id prefix, the pattern rotation ('rot-') and
+    # gapbot ('gapbot-') already use.
+    ours = await asyncio.to_thread(owned_symbols, executor.client)
+    if ours is None:
+        # UNKNOWN, not "none". Never fall back to flattening the account: that
+        # is the original bug wearing a broker outage as a disguise.
+        print("[EOD] Ownership UNKNOWN (order lookup failed); "
+              "flattening nothing this pass and reporting failure so we retry.")
+        return False
+    if not ours:
+        print("[EOD] revbot owns no symbols this session; nothing to flatten.")
+        return True
 
-    # Market-sell every open position
     try:
-        positions = executor.client.list_positions()
+        n = await asyncio.to_thread(cancel_our_open_orders, executor.client)
+        print(f"[EOD] Cancelled {n} revbot order(s) (other bots' orders untouched).")
     except Exception as e:
+        print(f"[EOD] Failed to cancel our orders: {e}")
+
+    # Market-close only the positions we opened
+    try:
+        positions = await asyncio.to_thread(executor.client.list_positions)
+    except Exception as e:
+        # Unknown state: never report success on a blind read.
         print(f"[EOD] Failed to fetch positions: {e}")
-        return
+        return False
+    skipped = [str(p.symbol).upper() for p in positions
+               if str(p.symbol).upper() not in ours]
+    if skipped:
+        print(f"[EOD] Leaving {len(skipped)} position(s) we do not own: "
+              f"{', '.join(sorted(skipped))}")
+    positions = [p for p in positions if str(p.symbol).upper() in ours]
 
     if not positions:
         print("[EOD] No open positions to liquidate.")
-        return
+        return True
 
+    try:
+        failsafe_pct = float(os.getenv("FAILSAFE_STOP_PCT", "0.02"))
+    except (TypeError, ValueError):
+        failsafe_pct = 0.02
+
+    failed = []
     for pos in positions:
         symbol = str(pos.symbol).upper()
-        signed_qty = int(float(pos.qty))
-        if signed_qty == 0:
+        signed_qty = float(pos.qty)
+        # Fractional positions must still be flattened: close_position closes
+        # whatever qty is held, so only a true zero is skippable (int() here
+        # used to truncate 0.5 shares to 0 and orphan them nightly).
+        if abs(signed_qty) < 1e-9:
             continue
         # The global cancel_all_orders above frees each position's bracket legs,
         # but that qty releases server-side ASYNCHRONOUSLY: an immediate market
@@ -431,14 +664,35 @@ async def liquidate_all_positions(executor):
         for _ in range(4):
             try:
                 await asyncio.to_thread(executor.client.close_position, symbol)
-                print(f"[EOD] Close submitted: {symbol} (was {signed_qty:+d})")
+                print(f"[EOD] Close submitted: {symbol} (was {signed_qty:+g})")
                 last_exc = None
                 break
             except Exception as e:
                 last_exc = e
                 await asyncio.sleep(0.5)
         if last_exc is not None:
+            failed.append(symbol)
             print(f"[EOD] Failed to close {symbol} after retries: {last_exc}")
+            # Its bracket legs are already cancelled — re-arm an emergency
+            # stop so the position is not carried naked while we wait for
+            # the next retry (or overnight if the bot dies here).
+            ref_px = getattr(pos, "current_price", None) or getattr(pos, "avg_entry_price", 0)
+            try:
+                await asyncio.to_thread(
+                    executor.rearm_protective_stop,
+                    symbol,
+                    signed_qty,
+                    "long" if signed_qty > 0 else "short",
+                    float(ref_px or 0),
+                    failsafe_pct,
+                )
+            except Exception as e:
+                print(f"[EOD] Emergency stop re-arm failed for {symbol}: {e}")
+
+    if failed:
+        print(f"[EOD] WARNING: {len(failed)} position(s) could not be closed: "
+              f"{', '.join(failed)} — emergency stops re-armed where possible.")
+    return not failed
 
 
 async def manage_channel_exits(executor, exec_config, lookback, timeframe):
@@ -497,6 +751,34 @@ async def manage_channel_exits(executor, exec_config, lookback, timeframe):
             print(f"[CHANNEL-EXIT] {symbol} reached the lower channel — covering short.")
         except Exception as e:
             print(f"[CHANNEL-EXIT] {symbol} short cover failed: {e}")
+
+
+async def manage_median_exits(executor, lookback: int, timeframe: str, band_length: int):
+    """Close either side as soon as price reaches the current rolling center."""
+    try:
+        positions = await asyncio.to_thread(executor.client.list_positions)
+    except Exception as e:
+        print(f"[MEDIAN-EXIT] Could not list positions: {e}")
+        return
+    for position in positions:
+        symbol = str(getattr(position, "symbol", "")).upper()
+        qty = _safe_qty(position)
+        if not symbol or qty == 0:
+            continue
+        try:
+            bars = await fetch_bars_for_symbol(symbol, timeframe, max(lookback, band_length))
+            bars = completed_bars_only(bars, timeframe)
+            if bars is None or len(bars) < band_length:
+                continue
+            median = float(bars["close"].astype(float).tail(band_length).mean())
+            price = float(getattr(position, "current_price", 0) or bars["close"].iloc[-1])
+            reached = (qty > 0 and price >= median) or (qty < 0 and price <= median)
+            if reached:
+                closer = executor.close_long if qty > 0 else executor.close_short
+                await asyncio.to_thread(closer, symbol)
+                print(f"[MEDIAN-EXIT] {symbol} reached rolling center {median:.2f}; closed.")
+        except Exception as e:
+            print(f"[MEDIAN-EXIT] {symbol} check failed: {e}")
 
 
 async def manage_trailing_stops(executor, portfolio_state, risk_config):
@@ -660,6 +942,7 @@ async def main():
     timeframe = os.getenv("TRADE_TIMEFRAME", "5Min")
     lookback = int(os.getenv("TRADE_LOOKBACK", 160))
     poll_interval = int(os.getenv("TRADE_POLL_INTERVAL", 30))
+    validate_eod_windows(poll_interval)
 
     # Market-regime filter: when the benchmark is below its trend EMA (risk-off),
     # suppress NEW long entries. Dip-buying every oversold name in a market-wide
@@ -677,6 +960,14 @@ async def main():
     # USE_BROAD_REVERSION_UNIVERSE=true. See reversion_bot/swing.py.
     swing_mode = parse_bool(os.getenv("SWING_OVERNIGHT_MODE", "False"), default=False)
     moc_window_min = int(os.getenv("MOC_ENTRY_WINDOW_MINUTES", 20))
+    # Batched bar fetch (opt-in, default OFF = today's per-symbol fetch). When ON,
+    # each cycle pre-fetches all symbols' bars in a few multi-symbol requests
+    # instead of one HTTP call per name. Essential for the 90-name broad universe
+    # on a slow link, where ~30 concurrent single-symbol TLS handshakes time out
+    # and the bot goes blind. Falls back to a per-symbol fetch for any name a batch
+    # omits, so it's strictly safer than the per-symbol path. See fetch_bars_for_symbols.
+    batch_bar_fetch = parse_bool(os.getenv("BATCH_BAR_FETCH", "False"), default=False)
+    batch_fetch_chunk = int(os.getenv("BATCH_FETCH_CHUNK", 50))
     # Persistent daemon mode (opt-in, default OFF = today's exit-at-close behavior).
     # When ON, the bot does NOT exit at the close — it sleeps until the next session
     # and keeps running, so you launch it ONCE and it's always alive for the MOC
@@ -691,6 +982,9 @@ async def main():
     # Lean short in risk-off tapes when shorts are enabled. Off by default
     # (shorts are off); turn on with ENABLE_SHORTS + this flag.
     favor_shorts_risk_off = parse_bool(os.getenv("FAVOR_SHORTS_IN_RISK_OFF", "False"))
+    require_risk_off_for_shorts = parse_bool(
+        os.getenv("REQUIRE_RISK_OFF_FOR_SHORTS", "True"), default=True
+    )
     # Sector-aware regime gate (opt-in): judge each long against ITS sector ETF's
     # trend (SMH/XLK/XLE/...), not just SPY — so a semis selloff suppresses semis
     # longs even while SPY holds. Default off = today's SPY-only behavior.
@@ -699,68 +993,8 @@ async def main():
     sector_combine = (os.getenv("SECTOR_REGIME_COMBINE", "or") or "or").strip().lower()
 
     # 2. INITIALIZE CONFIGURATIONS FIRST
-    strategy_config = ReversionConfig(
-        min_history=lookback,
-        min_dollar_volume=float(os.getenv("MIN_DOLLAR_VOLUME", 750000.0)),
-        min_price=float(os.getenv("MIN_PRICE", 2.0)),
-        max_spread_bps=float(os.getenv("MAX_SPREAD_BPS", 40.0)),
-        # Bollinger band entry zone (lb1/lb2 = sma -/+ band_std * std).
-        band_length=int(os.getenv("BAND_LENGTH", 20)),
-        band_std_1=float(os.getenv("BAND_STD_1", 1.0)),
-        band_std_2=float(os.getenv("BAND_STD_2", 2.0)),
-        # Indicator lookbacks.
-        ri_length=int(os.getenv("RI_LENGTH", 20)),
-        rsi_length=int(os.getenv("RSI_LENGTH", 14)),
-        adx_length=int(os.getenv("ADX_LENGTH", 14)),
-        trend_ema_length=int(os.getenv("TREND_EMA_LENGTH", 50)),
-        # Long oversold gates.
-        ri_threshold=float(os.getenv("RI_THRESHOLD", -0.5)),
-        rsi_max=float(os.getenv("RSI_MAX", 40.0)),
-        oversold_gate=os.getenv("OVERSOLD_GATE", "and"),
-        adx_max=float(os.getenv("ADX_MAX", 40.0)),
-        adx_hard_max=float(os.getenv("ADX_HARD_MAX", 50.0)),
-        rsi_hard_max=float(os.getenv("RSI_HARD_MAX", 70.0)),
-        max_vwap_extension_pct=float(os.getenv("MAX_VWAP_EXTENSION_PCT", 0.012)),
-        require_reclaim_lb1=parse_bool(os.getenv("REQUIRE_RECLAIM_LB1", "False")),
-        require_bullish_close=parse_bool(os.getenv("REQUIRE_BULLISH_CLOSE", "False")),
-        require_volume_expansion=parse_bool(os.getenv("REQUIRE_VOLUME_EXPANSION", "False")),
-        use_vwap_filter=parse_bool(os.getenv("USE_VWAP_FILTER", "False")),
-        use_trend_filter=parse_bool(os.getenv("USE_TREND_FILTER", "True")),
-        trend_filter_band_pct=float(os.getenv("TREND_FILTER_BAND_PCT", 0.02)),
-        loss_reentry_cooldown_minutes=int(os.getenv("LOSS_REENTRY_COOLDOWN_MINUTES", 90)),
-        # Volume confirmation.
-        volume_lookback=int(os.getenv("VOLUME_LOOKBACK", 20)),
-        volume_multiplier_min=float(os.getenv("VOLUME_MULTIPLIER_MIN", 1.0)),
-        # Trend-fail strategy.
-        trendfail_window=int(os.getenv("TRENDFAIL_WINDOW", 20)),
-        trendfail_threshold=float(os.getenv("TRENDFAIL_THRESHOLD", 0.005)),
-        # Short side (mirror) gates. Off by default: OOS backtest showed shorts
-        # bleeding on daily large-caps (8% WR). Enable with ENABLE_SHORTS=True
-        # paired with USE_MARKET_REGIME_FILTER + FAVOR_SHORTS_IN_RISK_OFF to
-        # only short in confirmed downtrends.
-        enable_shorts=parse_bool(os.getenv("ENABLE_SHORTS", "False"), default=False),
-        ri_short_threshold=float(os.getenv("RI_SHORT_THRESHOLD", 0.5)),
-        rsi_min=float(os.getenv("RSI_MIN", 65.0)),
-        rsi_hard_min=float(os.getenv("RSI_HARD_MIN", 30.0)),
-        risk_off_rsi_min=float(os.getenv("RISK_OFF_RSI_MIN", 55.0)),
-        risk_off_ri_short_threshold=float(os.getenv("RISK_OFF_RI_SHORT_THRESHOLD", 0.30)),
-    )
-
-    risk_config = RiskConfig(
-        risk_per_trade_pct=float(os.getenv("RISK_PER_TRADE_PCT", 0.005)),
-        max_position_value_pct=float(os.getenv("MAX_POSITION_VALUE_PCT", 0.15)),
-        min_rr=float(os.getenv("MIN_RR", 1.5)),
-        # Per-style ATR stop/target multiples.
-        stop_atr_multiple=float(os.getenv("STOP_ATR_MULTIPLE", 1.20)),
-        target_atr_multiple=float(os.getenv("TARGET_ATR_MULTIPLE", 3.50)),
-        trail_atr_multiple=float(os.getenv("TRAIL_ATR_MULTIPLE", 1.50)),
-        trend_stop_atr_multiple=float(os.getenv("TREND_STOP_ATR_MULTIPLE", 1.20)),
-        trend_target_atr_multiple=float(os.getenv("TREND_TARGET_ATR_MULTIPLE", 3.00)),
-        trendfail_stop_atr_multiple=float(os.getenv("TRENDFAIL_STOP_ATR_MULTIPLE", 1.10)),
-        trendfail_target_atr_multiple=float(os.getenv("TRENDFAIL_TARGET_ATR_MULTIPLE", 2.20)),
-        atr_length=int(os.getenv("ATR_LENGTH", 14)),
-        atr_floor_pct=float(os.getenv("ATR_FLOOR_PCT", 0.0035)),
-    )
+    strategy_config = strategy_config_from_env(lookback)
+    risk_config = risk_config_from_env()
 
     if not base_url:
         raise ValueError("Missing APCA_API_BASE_URL in .env file.")
@@ -777,6 +1011,7 @@ async def main():
         # Opt-in breakout exit (default off). Pair with a WIDE TARGET_ATR_MULTIPLE
         # so the bracket target is just a backstop the active channel exit beats.
         use_channel_exit=parse_bool(os.getenv("USE_CHANNEL_EXIT", "False")),
+        use_median_exit=parse_bool(os.getenv("USE_MEDIAN_EXIT", "True"), default=True),
         channel_exit_threshold=float(os.getenv("CHANNEL_EXIT_THRESHOLD", 0.80)),
         channel_lookback=int(os.getenv("CHANNEL_LOOKBACK", 80)),
         channel_k=float(os.getenv("CHANNEL_K", 2.0)),
@@ -912,6 +1147,9 @@ async def main():
     if swing_mode:
         print(f"SWING/OVERNIGHT mode: ON — enter in the MOC window (last {moc_window_min}m before "
               f"2:50pm CT), hold overnight/multi-day, no EOD/carryover flatten (tif={exec_config.tif}).")
+    if batch_bar_fetch:
+        print(f"Batched bar fetch: ON (all {len(symbols)} symbols in chunks of "
+              f"{batch_fetch_chunk}/request; per-symbol fallback for omissions).")
     if use_trailing_stop:
         print(f"Trailing stop: ON (stop ratchets to high_water - {risk_config.trail_atr_multiple:g}xATR; "
               f"target {risk_config.target_atr_multiple:g}xATR backstop)")
@@ -943,6 +1181,7 @@ async def main():
 
     cycle = 0
     last_booked_date = None      # persistent mode: book outcomes once per closed session
+    post_close_flatten_date = None  # persistent mode: flatten once per closed session
     try:
         while True:
             market_open = await asyncio.to_thread(is_market_open, executor)
@@ -970,9 +1209,12 @@ async def main():
                 session_over = await asyncio.to_thread(is_session_over, executor)
                 if session_over:
                     # Swing mode holds overnight (the ATR trail manages positions);
-                    # only flatten at session end in intraday mode.
-                    if not holds_overnight(swing_mode):
-                        await liquidate_all_positions(executor)
+                    # only flatten at session end in intraday mode. Once per
+                    # closed session — persistent mode used to re-run the whole
+                    # cancel-all/list/close churn every wake, all night.
+                    if not holds_overnight(swing_mode) and post_close_flatten_date != _today_ct():
+                        if await liquidate_all_positions(executor):
+                            post_close_flatten_date = _today_ct()
                     today_ct = _today_ct()
                     if today_ct != last_booked_date:        # book once per closed session
                         await reconcile_trade_outcomes(service, api_key, api_secret, base_url, outcome_reconcile_days)
@@ -988,7 +1230,7 @@ async def main():
                 await asyncio.sleep(nap)
                 continue
 
-            if is_eod_liquidation_window(executor) and not holds_overnight(swing_mode):
+            if (await asyncio.to_thread(is_eod_liquidation_window, executor)) and not holds_overnight(swing_mode):
                 await liquidate_all_positions(executor)
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] EOD liquidation done. Sleeping...")
                 await asyncio.sleep(poll_interval)
@@ -1016,11 +1258,12 @@ async def main():
             # Resolve the market regime once per cycle, up front, so the
             # short-bias relaxation can be applied during evaluation (not just
             # the long suppression afterwards).
-            risk_off = False
-            if use_market_filter or favor_shorts_risk_off:
+            risk_off = None
+            if (use_market_filter or favor_shorts_risk_off
+                    or (strategy_config.enable_shorts and require_risk_off_for_shorts)):
                 risk_off = await evaluate_market_regime(regime_symbol, regime_timeframe, regime_ema)
-            short_bias = risk_off and favor_shorts_risk_off
-            if risk_off:
+            short_bias = risk_off is True and favor_shorts_risk_off
+            if risk_off is True:
                 tag = "risk-off (favoring shorts)" if short_bias else "risk-off"
                 print(f"[REGIME] {regime_symbol} {regime_timeframe} below EMA{regime_ema} — {tag}.")
 
@@ -1038,6 +1281,17 @@ async def main():
                 if off:
                     print(f"[REGIME] sector risk-off (EMA{regime_ema}): {', '.join(off)}")
 
+            # Batch-fetch all symbols' bars up front (one request per chunk) when
+            # enabled, so the 90-name universe doesn't fan out ~30 fragile
+            # single-symbol connections. Any name the batch omits is fetched
+            # individually inside evaluate_symbol_only (prefetched_bars=None).
+            prefetched = {}
+            if batch_bar_fetch:
+                prefetched = await fetch_bars_for_symbols(
+                    symbols, timeframe, lookback, chunk_size=batch_fetch_chunk)
+                print(f"[BATCH] pre-fetched bars for {len(prefetched)}/{len(symbols)} "
+                      f"symbols in one pass.")
+
             # Fetch equity once per cycle — not per symbol (saves ~20 API calls).
             try:
                 cycle_equity = await asyncio.to_thread(get_account_equity, executor)
@@ -1045,7 +1299,9 @@ async def main():
                 cycle_equity = None
 
             eval_tasks = [
-                evaluate_symbol_only(s, lookback, timeframe, service, executor, short_bias, account_equity=cycle_equity)
+                evaluate_symbol_only(s, lookback, timeframe, service, executor,
+                                     short_bias, account_equity=cycle_equity,
+                                     prefetched_bars=prefetched.get(s))
                 for s in symbols
             ]
             raw_results = await asyncio.gather(*eval_tasks)
@@ -1064,7 +1320,7 @@ async def main():
                         print(f"[SWING] Outside the MOC entry window — holding {len(candidates)} "
                               f"candidate(s) for the close.")
                         candidates = []
-                elif is_eod_entry_cutoff(executor):
+                elif await asyncio.to_thread(is_eod_entry_cutoff, executor):
                     print(f"[EOD] Entry cutoff — blocking {len(candidates)} new entr(ies) near the close.")
                     candidates = []
 
@@ -1079,11 +1335,20 @@ async def main():
                     fallback_risk_off=(risk_off if use_market_filter else False),
                     combine=sector_combine,
                 )
-            elif use_market_filter and risk_off:
+            elif use_market_filter and risk_off is True:
                 candidates, dropped = suppress_longs_if_risk_off(candidates, True)
             if dropped:
                 names = ', '.join(c['symbol'] for c in dropped)
                 print(f"[REGIME] suppressed {len(dropped)} long(s): {names}")
+
+            if require_risk_off_for_shorts:
+                candidates, dropped_shorts = suppress_shorts_unless_risk_off(
+                    candidates, risk_off is True
+                )
+                if dropped_shorts:
+                    names = ', '.join(c['symbol'] for c in dropped_shorts)
+                    state = "unavailable" if risk_off is None else "risk-on"
+                    print(f"[REGIME] suppressed {len(dropped_shorts)} short(s) ({state}): {names}")
 
             # Keep equity tracking current for drawdown checks
             if all_results:
@@ -1096,12 +1361,18 @@ async def main():
             # Prune stale position_meta for symbols no longer held
             try:
                 positions = await asyncio.to_thread(executor.client.list_positions)
-                open_syms = [str(p.symbol).upper() for p in positions]
+                open_syms = {str(p.symbol).upper() for p in positions}
+                open_syms.update(await asyncio.to_thread(executor.open_order_symbols))
                 portfolio_state.prune_closed_positions(open_syms)
             except Exception:
                 pass
 
-            await execute_candidates(governor, executor, portfolio_state, candidates)
+            await execute_candidates(governor, executor, portfolio_state, candidates, service=service)
+
+            if exec_config.use_median_exit:
+                await manage_median_exits(
+                    executor, lookback, timeframe, strategy_config.band_length
+                )
 
             # Trailing stop: ratchet each open long's stop up toward the trailing
             # level (the validated edge). On by default.

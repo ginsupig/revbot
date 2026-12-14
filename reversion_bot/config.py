@@ -54,6 +54,9 @@ class ReversionConfig:
     # short_bias flag threaded from main.py through the engine.
     risk_off_rsi_min: float = 55.0
     risk_off_ri_short_threshold: float = 0.30
+    require_short_reject: bool = True
+    require_short_bearish_close: bool = True
+    short_trend_filter_band_pct: float = 0.0
 
     min_history: int = 160
 
@@ -65,7 +68,7 @@ class ReversionConfig:
     require_bullish_close: bool = False
     require_volume_expansion: bool = False
 
-    volume_lookback: int = 10
+    volume_lookback: int = 20
     volume_multiplier_min: float = 1.0
 
     use_vwap_filter: bool = False
@@ -90,14 +93,17 @@ class ReversionConfig:
     loss_reentry_cooldown_minutes: int = 90
 
     max_spread_bps: float = 40.0
-    min_dollar_volume: float = 300_000.0
+    require_spread_data: bool = False
+    min_dollar_volume: float = 750_000.0
     min_price: float = 2.0
 
 
 @dataclass(frozen=True)
 class RiskConfig:
     risk_per_trade_pct: float = 0.005
-    max_position_value_pct: float = 0.20
+    # Aligned with the live env default (main.py) so backtests and research
+    # size the way the bot actually trades.
+    max_position_value_pct: float = 0.15
 
     stop_atr_multiple: float = 1.20
     target_atr_multiple: float = 3.50
@@ -114,12 +120,11 @@ class RiskConfig:
     trendfail_stop_atr_multiple: float = 1.10
     trendfail_target_atr_multiple: float = 2.20
 
-    min_rr: float = 1.00
+    min_rr: float = 1.5
 
     atr_length: int = 14
     atr_floor_pct: float = 0.0035
 
-    round_lot: int = 1
     min_qty: int = 1
     min_position_value: float = 100.0
 
@@ -128,7 +133,8 @@ class RiskConfig:
 class ExecutionConfig:
     slippage_bps_buffer: float = 5.0
     limit_entry_offset_bps: float = 8.0
-    use_limit_entry: bool = False
+    # Aligned with the live env default (main.py): marketable-limit entries.
+    use_limit_entry: bool = True
     tif: str = "day"
     paper: bool = True
     base_url: str = ""
@@ -148,6 +154,7 @@ class ExecutionConfig:
     # OFF = today's static-bracket behavior. Pair with a WIDE TARGET_ATR_MULTIPLE
     # so the bracket target acts as a backstop the active exit beats.
     use_channel_exit: bool = False
+    use_median_exit: bool = True
     channel_exit_threshold: float = 0.80
     channel_lookback: int = 80
     channel_k: float = 2.0
